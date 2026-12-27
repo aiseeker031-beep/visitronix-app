@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
+import android.webkit.HttpAuthHandler
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
@@ -24,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Checklist
@@ -33,7 +35,6 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -367,16 +368,41 @@ fun AutomationScreen(
             ) {
                 when {
                     uiState.qaRunning && uiState.selectedMode == AutomationMode.BROWSER_QA && uiState.qaLivePreviewUrl.isNotBlank() -> {
+                        val previewProfile = uiState.qaActiveProfileForPreview
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
                                 WebView(ctx).apply {
                                     settings.javaScriptEnabled = true
-                                    webViewClient = WebViewClient()
+                                    settings.domStorageEnabled = true
+                                    previewProfile?.let { settings.userAgentString = it.userAgent }
+                                    webViewClient = object : WebViewClient() {
+                                        override fun onReceivedHttpAuthRequest(
+                                            view: WebView?,
+                                            handler: HttpAuthHandler?,
+                                            host: String?,
+                                            realm: String?
+                                        ) {
+                                            if (previewProfile != null && previewProfile.proxyUser.isNotBlank()) {
+                                                handler?.proceed(previewProfile.proxyUser, previewProfile.proxyPass)
+                                            } else {
+                                                handler?.cancel()
+                                            }
+                                        }
+
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            super.onPageFinished(view, url)
+                                            view?.evaluateJavascript(
+                                                "window.scrollTo({top: document.body.scrollHeight * 0.5, behavior:'smooth'});",
+                                                null
+                                            )
+                                        }
+                                    }
                                     loadUrl(uiState.qaLivePreviewUrl)
                                 }
                             },
                             update = { wv ->
+                                previewProfile?.let { wv.settings.userAgentString = it.userAgent }
                                 if (wv.url != uiState.qaLivePreviewUrl) {
                                     wv.loadUrl(uiState.qaLivePreviewUrl)
                                 }
@@ -551,7 +577,7 @@ private fun AutomationModeRow(
 
 private fun modeIcon(mode: AutomationMode): ImageVector = when (mode) {
     AutomationMode.QUICK_CHECK -> Icons.Default.Bolt
-    AutomationMode.DEEP_READER -> Icons.Default.MenuBook
+    AutomationMode.DEEP_READER -> Icons.AutoMirrored.Filled.MenuBook
     AutomationMode.BROWSER_QA -> Icons.Default.Web
     AutomationMode.LINK_CHECKER -> Icons.Default.Link
     AutomationMode.FORM_TESTER -> Icons.Default.Checklist

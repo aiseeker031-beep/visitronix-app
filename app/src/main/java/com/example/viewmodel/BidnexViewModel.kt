@@ -1,7 +1,6 @@
 package com.example.viewmodel
 
 import android.app.Application
-import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AutomationMode
@@ -19,8 +18,13 @@ import com.example.engine.DeviceTelemetryProvider
 import com.example.engine.FingerprintCheckResult
 import com.example.engine.NetworkQaEngine
 import com.example.engine.PhoneTelemetry
+import com.example.engine.ProfileCookieVault
 import com.example.engine.ProxyCheckResult
+import com.example.engine.UpstreamProxyConfig
+import com.example.engine.WebViewProxyManager
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -30,6 +34,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicInteger
 
 data class LiveProfileCardStatus(
     val profileId: Long,
@@ -56,12 +63,13 @@ data class PageQaSnapshot(
     val wordCount: Int = 0,
     val cookiesCount: Int = 0,
     val scrollHeight: Int = 0,
+    val blockedTrackers: Int = 0,
     val checkedAt: Long = 0L
 )
 
 data class BidnexUiState(
     val telemetry: PhoneTelemetry = PhoneTelemetry(),
-    val globalTargetUrl: String = "https://example.com",
+    val globalTargetUrl: String = "https://www.whatismyip.com",
     val selectedMode: AutomationMode = AutomationMode.QUICK_CHECK,
     val concurrentChecks: Int = 5,
     val pageTimeoutSec: Int = 20,
@@ -75,6 +83,7 @@ data class BidnexUiState(
     val qaCurrentProfileIndex: Int = 0,
     val qaTotalProfilesInRun: Int = 0,
     val qaActiveProfileLabel: String = "",
+    val qaActiveProfileForPreview: BrowserProfileEntity? = null,
     val qaProgress: Float = 0f,
     val qaLatestReport: QaReportEntity? = null,
     val qaLivePreviewUrl: String = "",
@@ -87,6 +96,11 @@ data class BidnexUiState(
     val activeTabProfileId: Long? = null,
     val tabUrls: Map<Long, String> = emptyMap(),
     val browserCommand: BrowserCommand? = null,
+    val browserProxyStatus: String = "Direct Connection",
+    val browserProxyActive: Boolean = false,
+    val browserProxyBinding: Boolean = false,
+    val browserProxyError: String? = null,
+    val blockedTrackersCount: Int = 0,
     val activePageQa: PageQaSnapshot? = null,
     val publicProxies: List<PublicProxyItem> = emptyList(),
     val isLoadingPublicProxies: Boolean = false,
@@ -118,6 +132,7 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
     private val repository = BidnexRepository(db.bidnexDao())
     private val telemetryProvider = DeviceTelemetryProvider(application)
     private val qaEngine = NetworkQaEngine()
+    val cookieVault = ProfileCookieVault(application)
 
     val profiles: StateFlow<List<BrowserProfileEntity>> = repository.profiles
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -141,6 +156,59 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                 delay(6000)
             }
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        qaJob?.cancel()
+        autoEngineJob?.cancel()
+        WebViewProxyManager.shutdown()
+    }
+
+    /**
+     * Resolves the real upstream proxy for a profile:
+     * 1) Profile's own proxy if configured
+     * 2) Connected global VPN/Proxy server from VPN Center if any
+     * 3) null (Direct connection)
+     */
+    fun resolveEffectiveProxy(profile: BrowserProfileEntity?): UpstreamProxyConfig? {
+        if (profile != null && profile.proxyHost.isNotBlank() && profile.proxyPort in 1..65535) {
+            return UpstreamProxyConfig(
+                host = profile.proxyHost,
+                port = profile.proxyPort,
+                protocol = profile.proxyProtocol.ifBlank { "HTTP" },
+                username = profile.proxyUser,
+                password = profile.proxyPass
+            )
+        }
+        val activeVpn = vpnServers.value.firstOrNull { it.isConnected }
+        if (activeVpn != null && activeVpn.host.isNotBlank() && activeVpn.port in 1..65535) {
+            return UpstreamProxyConfig(
+                host = activeVpn.host,
+                port = activeVpn.port,
+                protocol = activeVpn.protocol.ifBlank { "HTTP" }
+            )
+        }
+        return null
+    }
+
+    suspend fun bindWebViewProxyForProfile(profile: BrowserProfileEntity?): Boolean {
+        val effective = resolveEffectiveProxy(profile)
+        _uiState.update { it.copy(browserProxyBinding = true, browserProxyError = null) }
+        val result = WebViewProxyManager.applyProxy(effective)
+        _uiState.update {
+            it.copy(
+                browserProxyBinding = false,
+                browserProxyActive = result.isProxied,
+                browserProxyStatus = result.summary,
+                browserProxyError = result.error
+            )
+        }
+        return result.applied
+    }
+
+    fun incrementBlockedTrackers() {
+        _uiState.update { it.copy(blockedTrackersCount = it.blockedTrackersCount + 1) }
     }
 
     fun clearStatusMessage() {
@@ -169,6 +237,7 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
     fun createSingleProfile(
         name: String,
         proxyInput: String,
+        proxyProtocol: String,
         country: CountryPreset,
         device: DevicePreset,
         targetUrl: String = _uiState.value.globalTargetUrl
@@ -182,6 +251,7 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                 country = country,
                 device = device,
                 proxyInput = proxyInput,
+                proxyProtocol = proxyProtocol,
                 targetUrl = normalizedUrl
             )
             val id = repository.addProfile(entity)
@@ -195,6 +265,55 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (created.proxyHost.isNotBlank()) {
                 testProfileProxy(created)
+            }
+        }
+    }
+
+    fun updateProfileDetails(
+        existing: BrowserProfileEntity,
+        name: String,
+        proxyInput: String,
+        proxyProtocol: String,
+        country: CountryPreset,
+        device: DevicePreset,
+        targetUrl: String
+    ) {
+        viewModelScope.launch {
+            val parsed = ProfileCatalog.parseProxyString(proxyInput, proxyProtocol)
+            val normalizedTarget = qaEngine.normalizeUrl(targetUrl)
+            val updated = existing.copy(
+                name = name.ifBlank { existing.name },
+                countryCode = country.code,
+                countryName = country.name,
+                flagEmoji = country.flag,
+                language = country.language,
+                timezone = country.timezone,
+                deviceModel = device.model,
+                androidVersion = device.androidVersion,
+                ramGb = device.ramGb,
+                screenResolution = device.screen,
+                userAgent = device.buildUserAgent(),
+                proxyRaw = parsed?.raw ?: "",
+                proxyProtocol = parsed?.protocol ?: proxyProtocol,
+                proxyHost = parsed?.host ?: "",
+                proxyPort = parsed?.port ?: 0,
+                proxyUser = parsed?.user ?: "",
+                proxyPass = parsed?.pass ?: "",
+                proxyStatus = if (parsed != null) ProxyStatus.TESTING else ProxyStatus.DIRECT,
+                proxyError = "",
+                lastIp = if (parsed != null) "Checking..." else "Direct",
+                lastLatencyMs = 0,
+                targetUrl = normalizedTarget
+            )
+            repository.updateProfile(updated)
+            _uiState.update {
+                it.copy(
+                    inlineProxyTestResult = null,
+                    statusMessage = "${updated.name} updated"
+                )
+            }
+            if (updated.proxyHost.isNotBlank()) {
+                testProfileProxy(updated)
             }
         }
     }
@@ -218,14 +337,14 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun importBulkProxies(rawLines: String, createNewIfNeeded: Boolean = true) {
+    fun importBulkProxies(rawLines: String, defaultProtocol: String = "HTTP", createNewIfNeeded: Boolean = true) {
         viewModelScope.launch {
             val parsedList = rawLines.lineSequence()
-                .mapNotNull { ProfileCatalog.parseProxyString(it) }
+                .mapNotNull { ProfileCatalog.parseProxyString(it, defaultProtocol) }
                 .take(50)
                 .toList()
             if (parsedList.isEmpty()) {
-                showMessage("No valid proxies found (use host:port or host:port:user:pass)")
+                showMessage("No valid proxies found (use host:port, host:port:user:pass, or socks5://host:port)")
                 return@launch
             }
             val currentProfiles = repository.getProfilesOnce()
@@ -235,43 +354,55 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                     val existing = currentProfiles[idx]
                     val updated = existing.copy(
                         proxyRaw = parsed.raw,
+                        proxyProtocol = parsed.protocol,
                         proxyHost = parsed.host,
                         proxyPort = parsed.port,
                         proxyUser = parsed.user,
                         proxyPass = parsed.pass,
                         proxyStatus = ProxyStatus.TESTING,
+                        proxyError = "",
                         lastIp = "Checking..."
                     )
                     repository.updateProfile(updated)
                     updatedProfiles.add(updated)
                 } else if (createNewIfNeeded) {
                     val number = currentProfiles.size + (idx - currentProfiles.size) + 1
+                    val rawStr = buildString {
+                        append(parsed.protocol.lowercase()).append("://")
+                        if (parsed.user.isNotBlank()) {
+                            append(parsed.user).append(":").append(parsed.pass).append("@")
+                        }
+                        append(parsed.host).append(":").append(parsed.port)
+                    }
                     val created = ProfileCatalog.createRandomProfile(
                         index = number,
-                        proxyInput = if (parsed.user.isNotBlank()) {
-                            "${parsed.host}:${parsed.port}:${parsed.user}:${parsed.pass}"
-                        } else {
-                            "${parsed.host}:${parsed.port}"
-                        },
+                        proxyInput = rawStr,
+                        proxyProtocol = parsed.protocol,
                         targetUrl = qaEngine.normalizeUrl(_uiState.value.globalTargetUrl)
                     )
                     val newId = repository.addProfile(created)
                     updatedProfiles.add(created.copy(id = newId))
                 }
             }
-            showMessage("Assigned ${updatedProfiles.size} proxies — verifying live status...")
+            showMessage("Assigned ${updatedProfiles.size} proxies — verifying live exit IPs...")
             updatedProfiles.forEach { profile ->
                 launch { testProfileProxy(profile) }
             }
         }
     }
 
-    fun testInlineProxy(proxyInput: String) {
+    fun testInlineProxy(proxyInput: String, defaultProtocol: String = "HTTP") {
         viewModelScope.launch {
-            val parsed = ProfileCatalog.parseProxyString(proxyInput)
+            val parsed = ProfileCatalog.parseProxyString(proxyInput, defaultProtocol)
             _uiState.update { it.copy(isTestingInlineProxy = true, inlineProxyTestResult = null) }
             val result = if (parsed != null) {
-                qaEngine.testProxyConnection(parsed.host, parsed.port, parsed.user, parsed.pass)
+                qaEngine.testProxyConnection(
+                    host = parsed.host,
+                    port = parsed.port,
+                    protocol = parsed.protocol,
+                    user = parsed.user,
+                    pass = parsed.pass
+                )
             } else {
                 qaEngine.checkDirectPublicIp()
             }
@@ -290,11 +421,12 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
 
     fun testProfileProxy(profile: BrowserProfileEntity) {
         viewModelScope.launch {
-            repository.updateProfile(profile.copy(proxyStatus = ProxyStatus.TESTING))
+            repository.updateProfile(profile.copy(proxyStatus = ProxyStatus.TESTING, proxyError = ""))
             val res = if (profile.proxyHost.isNotBlank() && profile.proxyPort > 0) {
                 qaEngine.testProxyConnection(
                     host = profile.proxyHost,
                     port = profile.proxyPort,
+                    protocol = profile.proxyProtocol,
                     user = profile.proxyUser,
                     pass = profile.proxyPass
                 )
@@ -309,10 +441,17 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
             repository.updateProfile(
                 profile.copy(
                     proxyStatus = newStatus,
+                    proxyError = if (res.isLive) "" else res.detail,
                     lastIp = res.resolvedIp,
                     lastLatencyMs = res.latencyMs
                 )
             )
+            if (profile.proxyHost.isNotBlank()) {
+                showMessage(
+                    if (res.isLive) "${profile.name}: LIVE (${res.resolvedIp}, ${res.latencyMs}ms)"
+                    else "${profile.name}: DEAD (${res.detail})"
+                )
+            }
         }
     }
 
@@ -330,6 +469,10 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteProfile(profile: BrowserProfileEntity) {
         viewModelScope.launch {
+            cookieVault.clearProfileVault(
+                profileId = profile.id,
+                clearLiveManager = _uiState.value.activeTabProfileId == profile.id
+            )
             repository.deleteProfile(profile.id)
             _uiState.update { state ->
                 val remaining = state.openTabProfileIds.filterNot { it == profile.id }
@@ -355,7 +498,6 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                         openTabProfileIds = listOf(id),
                         activeTabProfileId = id,
                         tabUrls = mapOf(id to url),
-                        browserCommand = BrowserCommand(action = "LOAD_URL", payload = url),
                         statusMessage = "Created Profile 1 and opened $url"
                     )
                 }
@@ -369,7 +511,6 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                         openTabProfileIds = ids,
                         activeTabProfileId = ids.first(),
                         tabUrls = urlMap,
-                        browserCommand = BrowserCommand(action = "LOAD_URL", payload = url),
                         statusMessage = "Loaded target URL in ${ids.size} profile tabs"
                     )
                 }
@@ -422,30 +563,31 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
             state.copy(
                 openTabProfileIds = tabs,
                 activeTabProfileId = profile.id,
-                tabUrls = state.tabUrls + (profile.id to target),
-                browserCommand = BrowserCommand(action = "LOAD_URL", payload = target)
+                tabUrls = state.tabUrls + (profile.id to target)
             )
         }
     }
 
     fun selectBrowserTab(profileId: Long) {
         _uiState.update { state ->
-            val url = state.tabUrls[profileId] ?: state.globalTargetUrl
-            state.copy(
-                activeTabProfileId = profileId,
-                browserCommand = BrowserCommand(action = "LOAD_URL", payload = url)
-            )
+            state.copy(activeTabProfileId = profileId)
         }
     }
 
     fun closeBrowserTab(profileId: Long) {
-        _uiState.update { state ->
-            val updated = state.openTabProfileIds.filterNot { it == profileId }
-            val nextActive = if (state.activeTabProfileId == profileId) updated.firstOrNull() else state.activeTabProfileId
-            state.copy(
-                openTabProfileIds = updated,
-                activeTabProfileId = nextActive
-            )
+        viewModelScope.launch {
+            val currentUrl = _uiState.value.tabUrls[profileId]
+            if (currentUrl != null) {
+                cookieVault.saveDomainCookie(profileId, currentUrl)
+            }
+            _uiState.update { state ->
+                val updated = state.openTabProfileIds.filterNot { it == profileId }
+                val nextActive = if (state.activeTabProfileId == profileId) updated.firstOrNull() else state.activeTabProfileId
+                state.copy(
+                    openTabProfileIds = updated,
+                    activeTabProfileId = nextActive
+                )
+            }
         }
     }
 
@@ -466,15 +608,16 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(browserCommand = BrowserCommand(action = action, payload = payload)) }
     }
 
-    fun onBrowserPageFinished(profileId: Long?, url: String, cookiesCount: Int) {
+    fun onBrowserPageFinished(profileId: Long?, url: String) {
         if (profileId != null) {
+            val count = cookieVault.saveDomainCookie(profileId, url)
             _uiState.update { state ->
                 state.copy(tabUrls = state.tabUrls + (profileId to url))
             }
             val profile = profiles.value.firstOrNull { it.id == profileId }
-            if (profile != null && profile.cookiesCount != cookiesCount) {
+            if (profile != null && profile.cookiesCount != count) {
                 viewModelScope.launch {
-                    repository.updateProfile(profile.copy(cookiesCount = cookiesCount))
+                    repository.updateProfile(profile.copy(cookiesCount = count))
                 }
             }
         }
@@ -523,7 +666,7 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
         qaJob?.cancel()
         qaJob = viewModelScope.launch {
             val state = _uiState.value
-            val activeProfiles = profiles.value.filter { it.autoEnabled }.ifEmpty {
+            val activeProfiles = repository.getProfilesOnce().filter { it.autoEnabled }.ifEmpty {
                 listOf(
                     ProfileCatalog.createRandomProfile(
                         index = 1,
@@ -532,11 +675,7 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 )
             }
-            val totalRounds = if (state.selectedMode == AutomationMode.SCHEDULED_MONITOR) {
-                state.qaRounds.coerceAtLeast(1)
-            } else {
-                state.qaRounds
-            }
+            val totalRounds = state.qaRounds.coerceAtLeast(1)
             val totalSteps = (totalRounds * activeProfiles.size).coerceAtLeast(1)
             var completedSteps = 0
 
@@ -560,18 +699,27 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                         delay(250)
                     }
                     val target = qaEngine.normalizeUrl(_uiState.value.globalTargetUrl)
+                    val effectiveProxy = resolveEffectiveProxy(profile)
+
+                    if (_uiState.value.selectedMode == AutomationMode.BROWSER_QA) {
+                        WebViewProxyManager.applyProxy(effectiveProxy)
+                    }
+
                     _uiState.update {
                         it.copy(
                             qaCurrentRound = round,
                             qaCurrentProfileIndex = idx + 1,
                             qaActiveProfileLabel = "${profile.flagEmoji} ${profile.name} ${profile.flagEmoji}",
+                            qaActiveProfileForPreview = profile,
                             qaLivePreviewUrl = target
                         )
                     }
+
                     val report = qaEngine.runQaCheck(
                         urlRaw = target,
                         mode = _uiState.value.selectedMode,
                         profile = profile,
+                        effectiveProxy = effectiveProxy,
                         timeoutSec = _uiState.value.pageTimeoutSec,
                         retries = _uiState.value.failRetry
                     )
@@ -583,7 +731,7 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                             qaLatestReport = report
                         )
                     }
-                    delay(350)
+                    delay(if (_uiState.value.selectedMode == AutomationMode.BROWSER_QA) 1800L else 350L)
                 }
                 if (round < totalRounds) {
                     val waitMinutes = if (_uiState.value.selectedMode == AutomationMode.SCHEDULED_MONITOR) {
@@ -622,7 +770,7 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // --- Auto Engine Master Queue ---
+    // --- Auto Engine Master Queue (Respects switches + checkboxes + bounded concurrency) ---
 
     fun setAutoEngineConcurrency(value: Int) {
         _uiState.update { it.copy(autoEngineConcurrency = value.coerceIn(1, 5)) }
@@ -645,11 +793,14 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                 repository.addProfiles(seed)
                 current = repository.getProfilesOnce()
             }
-            val targetList = current.filter { it.autoEnabled }
+
+            val selectedAndEnabled = current.filter { it.autoEnabled && it.isSelectedForBatch }
+            val targetList = selectedAndEnabled.ifEmpty { current.filter { it.autoEnabled } }
             if (targetList.isEmpty()) {
-                showMessage("Create or enable at least one profile first")
+                showMessage("Enable and select at least one profile first")
                 return@launch
             }
+
             val initialCards = targetList.map { p ->
                 LiveProfileCardStatus(
                     profileId = p.id,
@@ -668,43 +819,55 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
-            targetList.forEachIndexed { idx, profile ->
-                if (!isActive) return@launch
-                while (_uiState.value.autoEnginePaused && isActive) {
-                    delay(250)
-                }
-                updateLiveCard(profile.id, "RUNNING", "proxy/internet check...")
-                val url = qaEngine.normalizeUrl(profile.targetUrl.ifBlank { _uiState.value.globalTargetUrl })
-                val report = qaEngine.runQaCheck(
-                    urlRaw = url,
-                    mode = AutomationMode.QUICK_CHECK,
-                    profile = profile,
-                    timeoutSec = _uiState.value.pageTimeoutSec,
-                    retries = _uiState.value.failRetry
-                )
-                repository.addReport(report)
-                val proxyLabel = profile.proxyRaw.ifBlank { "direct" }
-                if (report.passed) {
-                    updateLiveCard(
-                        profileId = profile.id,
-                        state = "OK",
-                        detail = "OK • HTTP ${report.httpStatus} • ${report.responseTimeMs}ms • $proxyLabel",
-                        httpStatus = report.httpStatus,
-                        responseTimeMs = report.responseTimeMs
-                    )
-                } else {
-                    updateLiveCard(
-                        profileId = profile.id,
-                        state = "FAIL",
-                        detail = "FAIL • ${report.summary} • $proxyLabel",
-                        httpStatus = report.httpStatus,
-                        responseTimeMs = report.responseTimeMs
-                    )
-                }
-                _uiState.update {
-                    it.copy(autoEngineProgress = (idx + 1).toFloat() / targetList.size.toFloat())
+            val semaphore = Semaphore(_uiState.value.autoEngineConcurrency.coerceIn(1, 5))
+            val completed = AtomicInteger(0)
+
+            val jobs = targetList.map { profile ->
+                async {
+                    semaphore.withPermit {
+                        if (!isActive) return@withPermit
+                        while (_uiState.value.autoEnginePaused && isActive) {
+                            delay(250)
+                        }
+                        val effectiveProxy = resolveEffectiveProxy(profile)
+                        val routeLabel = effectiveProxy?.displayLabel() ?: "direct"
+                        updateLiveCard(profile.id, "RUNNING", "checking via $routeLabel...")
+
+                        val url = qaEngine.normalizeUrl(profile.targetUrl.ifBlank { _uiState.value.globalTargetUrl })
+                        val report = qaEngine.runQaCheck(
+                            urlRaw = url,
+                            mode = AutomationMode.QUICK_CHECK,
+                            profile = profile,
+                            effectiveProxy = effectiveProxy,
+                            timeoutSec = _uiState.value.pageTimeoutSec,
+                            retries = _uiState.value.failRetry
+                        )
+                        repository.addReport(report)
+                        if (report.passed) {
+                            updateLiveCard(
+                                profileId = profile.id,
+                                state = "OK",
+                                detail = "OK • HTTP ${report.httpStatus} • ${report.responseTimeMs}ms • $routeLabel",
+                                httpStatus = report.httpStatus,
+                                responseTimeMs = report.responseTimeMs
+                            )
+                        } else {
+                            updateLiveCard(
+                                profileId = profile.id,
+                                state = "FAIL",
+                                detail = report.summary,
+                                httpStatus = report.httpStatus,
+                                responseTimeMs = report.responseTimeMs
+                            )
+                        }
+                        val done = completed.incrementAndGet()
+                        _uiState.update {
+                            it.copy(autoEngineProgress = done.toFloat() / targetList.size.toFloat())
+                        }
+                    }
                 }
             }
+            jobs.awaitAll()
 
             _uiState.update {
                 it.copy(
@@ -789,20 +952,26 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
         notes: String
     ) {
         viewModelScope.launch {
-            val latency = qaEngine.testTcpServerLatency(host.trim(), port)
+            val cleanHost = host.trim()
+            val cleanProto = protocol.uppercase().ifBlank { "HTTP" }
+            val probe = qaEngine.testProxyConnection(cleanHost, port, cleanProto)
+            val latency = if (probe.isLive) probe.latencyMs else qaEngine.testTcpServerLatency(cleanHost, port)
             val server = VpnServerEntity(
                 name = name.ifBlank { "${country.name} Server" },
-                host = host.trim(),
+                host = cleanHost,
                 port = port,
-                protocol = protocol,
+                protocol = cleanProto,
                 countryCode = country.code,
                 flagEmoji = country.flag,
                 latencyMs = latency,
                 isConnected = false,
-                notes = notes.trim()
+                notes = if (probe.isLive) "Exit IP: ${probe.resolvedIp}" else notes.trim()
             )
             repository.addVpnServer(server)
-            showMessage("VPN/Proxy server ${server.name} added")
+            showMessage(
+                if (probe.isLive) "${server.name} verified (${probe.resolvedIp}, ${probe.latencyMs}ms)"
+                else "${server.name} added (${probe.detail})"
+            )
         }
     }
 
@@ -810,16 +979,54 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             if (server.isConnected) {
                 repository.updateVpnServer(server.copy(isConnected = false))
+                val activeProfile = profiles.value.firstOrNull { it.id == _uiState.value.activeTabProfileId }
+                bindWebViewProxyForProfile(activeProfile)
                 showMessage("Disconnected ${server.name}")
             } else {
-                val latency = qaEngine.testTcpServerLatency(server.host, server.port)
+                val probe = qaEngine.testProxyConnection(server.host, server.port, server.protocol)
                 repository.setConnectedVpnServer(null)
-                repository.updateVpnServer(server.copy(isConnected = true, latencyMs = latency))
+                val updated = server.copy(
+                    isConnected = true,
+                    latencyMs = if (probe.latencyMs > 0) probe.latencyMs else server.latencyMs,
+                    notes = if (probe.isLive) "Exit IP: ${probe.resolvedIp}" else probe.detail
+                )
+                repository.updateVpnServer(updated)
+                val activeProfile = profiles.value.firstOrNull { it.id == _uiState.value.activeTabProfileId }
+                if (activeProfile == null || activeProfile.proxyHost.isBlank()) {
+                    WebViewProxyManager.applyProxy(
+                        UpstreamProxyConfig(updated.host, updated.port, updated.protocol)
+                    )
+                }
                 showMessage(
-                    if (latency > 0) "Active server: ${server.name} (${latency}ms)"
-                    else "Selected ${server.name} (TCP probe timeout)"
+                    if (probe.isLive) "Gateway active: ${server.name} (Exit IP ${probe.resolvedIp})"
+                    else "Gateway selected (${probe.detail})"
                 )
             }
+        }
+    }
+
+    fun applyVpnServerToAllProfiles(server: VpnServerEntity) {
+        viewModelScope.launch {
+            val all = repository.getProfilesOnce()
+            if (all.isEmpty()) {
+                showMessage("No profiles to assign yet")
+                return@launch
+            }
+            all.forEach { p ->
+                val updated = p.copy(
+                    proxyRaw = "${server.host}:${server.port}",
+                    proxyProtocol = server.protocol,
+                    proxyHost = server.host,
+                    proxyPort = server.port,
+                    proxyUser = "",
+                    proxyPass = "",
+                    proxyStatus = ProxyStatus.TESTING,
+                    proxyError = ""
+                )
+                repository.updateProfile(updated)
+                launch { testProfileProxy(updated) }
+            }
+            showMessage("Applied ${server.host}:${server.port} to ${all.size} profiles")
         }
     }
 
@@ -856,14 +1063,14 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
 
     fun testPublicProxyItem(item: PublicProxyItem) {
         viewModelScope.launch {
-            val latency = qaEngine.testTcpServerLatency(item.host, item.port)
+            val probe = qaEngine.testProxyConnection(item.host, item.port, item.protocol, timeoutSec = 7)
             _uiState.update { state ->
                 state.copy(
                     publicProxies = state.publicProxies.map { p ->
                         if (p.host == item.host && p.port == item.port) {
                             p.copy(
-                                latencyMs = latency,
-                                status = if (latency > 0) "LIVE" else "DEAD"
+                                latencyMs = probe.latencyMs,
+                                status = if (probe.isLive) "LIVE" else "DEAD"
                             )
                         } else p
                     }
@@ -878,7 +1085,8 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
             if (current.isEmpty()) {
                 val created = ProfileCatalog.createRandomProfile(
                     index = 1,
-                    proxyInput = "${item.host}:${item.port}"
+                    proxyInput = "${item.protocol.lowercase()}://${item.host}:${item.port}",
+                    proxyProtocol = item.protocol
                 )
                 val id = repository.addProfile(created)
                 testProfileProxy(created.copy(id = id))
@@ -887,11 +1095,13 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
                 val target = current.firstOrNull { it.proxyHost.isBlank() } ?: current.first()
                 val updated = target.copy(
                     proxyRaw = "${item.host}:${item.port}",
+                    proxyProtocol = item.protocol,
                     proxyHost = item.host,
                     proxyPort = item.port,
                     proxyUser = "",
                     proxyPass = "",
-                    proxyStatus = ProxyStatus.TESTING
+                    proxyStatus = ProxyStatus.TESTING,
+                    proxyError = ""
                 )
                 repository.updateProfile(updated)
                 testProfileProxy(updated)
@@ -936,11 +1146,10 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearProfileCookies(profile: BrowserProfileEntity) {
         viewModelScope.launch {
-            runCatching {
-                val cm = CookieManager.getInstance()
-                cm.removeAllCookies(null)
-                cm.flush()
-            }
+            cookieVault.clearProfileVault(
+                profileId = profile.id,
+                clearLiveManager = _uiState.value.activeTabProfileId == profile.id
+            )
             repository.updateProfile(profile.copy(cookiesCount = 0))
             showMessage("Cookie vault cleared for ${profile.name}")
         }
@@ -949,12 +1158,23 @@ class BidnexViewModel(application: Application) : AndroidViewModel(application) 
     fun runLiveFingerprintTest(profile: BrowserProfileEntity) {
         viewModelScope.launch {
             _uiState.update { it.copy(isTestingFingerprint = true) }
-            val result = qaEngine.runFingerprintTest(profile)
+            val effectiveProxy = resolveEffectiveProxy(profile)
+            val result = qaEngine.runFingerprintTest(profile, effectiveProxy)
+            if (result.success && profile.id > 0L) {
+                repository.updateProfile(
+                    profile.copy(
+                        lastIp = result.publicIp,
+                        lastLatencyMs = result.latencyMs,
+                        proxyStatus = if (profile.proxyHost.isNotBlank()) ProxyStatus.LIVE else ProxyStatus.DIRECT,
+                        proxyError = ""
+                    )
+                )
+            }
             _uiState.update {
                 it.copy(
                     isTestingFingerprint = false,
                     fingerprintResult = result,
-                    statusMessage = if (result.success) "Fingerprint check passed (${result.latencyMs}ms)" else result.note
+                    statusMessage = result.note
                 )
             }
         }

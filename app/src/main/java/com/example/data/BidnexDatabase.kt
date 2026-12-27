@@ -61,7 +61,7 @@ interface BidnexDao {
 
 @Database(
     entities = [BrowserProfileEntity::class, QaReportEntity::class, VpnServerEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class BidnexDatabase : RoomDatabase() {

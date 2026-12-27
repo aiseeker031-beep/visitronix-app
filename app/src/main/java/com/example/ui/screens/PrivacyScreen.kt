@@ -271,10 +271,16 @@ fun PrivacyScreen(
                                 color = if (res.success) NeonGreen else AmberGold
                             )
                             Text(
-                                text = "Public IP: ${res.publicIp} • ${res.latencyMs}ms",
+                                text = "Exit IP: ${res.publicIp} • ${res.latencyMs}ms",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = 11.sp,
                                 color = TextPrimary
+                            )
+                            Text(
+                                text = "Route: ${res.proxyRoute}",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 10.5.sp,
+                                color = ElectricCyan
                             )
                             Text(
                                 text = "Echoed Language: ${res.echoedLanguage}",

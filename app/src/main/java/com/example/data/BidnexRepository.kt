@@ -58,6 +58,7 @@ class BidnexRepository(private val dao: BidnexDao) {
                     put("timezone", p.timezone)
                     put("canvasSeed", p.canvasSeed)
                     put("proxyRaw", p.proxyRaw)
+                    put("proxyProtocol", p.proxyProtocol)
                     put("proxyHost", p.proxyHost)
                     put("proxyPort", p.proxyPort)
                     put("proxyUser", p.proxyUser)
@@ -108,12 +109,13 @@ class BidnexRepository(private val dao: BidnexDao) {
                         timezone = obj.optString("timezone", country.timezone),
                         canvasSeed = obj.optString("canvasSeed", ProfileCatalog.generateCanvasSeed()),
                         proxyRaw = obj.optString("proxyRaw", if (host.isNotBlank() && port > 0) "$host:$port" else ""),
+                        proxyProtocol = obj.optString("proxyProtocol", "HTTP"),
                         proxyHost = host,
                         proxyPort = port,
                         proxyUser = obj.optString("proxyUser", ""),
                         proxyPass = obj.optString("proxyPass", ""),
                         proxyStatus = if (host.isNotBlank() && port > 0) ProxyStatus.TESTING else ProxyStatus.DIRECT,
-                        lastIp = if (host.isNotBlank()) "Unverified" else "Direct",
+                        lastIp = if (host.isNotBlank()) "Checking..." else "Direct",
                         targetUrl = obj.optString("targetUrl", "https://example.com")
                     )
                 )

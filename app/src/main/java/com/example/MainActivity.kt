@@ -187,11 +187,14 @@ fun BidnexApp(
                                 globalTargetUrl = uiState.globalTargetUrl,
                                 inlineProxyResult = uiState.inlineProxyTestResult,
                                 isTestingInlineProxy = uiState.isTestingInlineProxy,
-                                onCreateSingle = { name, proxy, country, device ->
-                                    viewModel.createSingleProfile(name, proxy, country, device)
+                                onCreateSingle = { name, proxy, protocol, country, device, targetUrl ->
+                                    viewModel.createSingleProfile(name, proxy, protocol, country, device, targetUrl)
+                                },
+                                onUpdateProfile = { existing, name, proxy, protocol, country, device, targetUrl ->
+                                    viewModel.updateProfileDetails(existing, name, proxy, protocol, country, device, targetUrl)
                                 },
                                 onCreateMultiple = viewModel::createMultipleProfiles,
-                                onBulkPasteProxies = { raw -> viewModel.importBulkProxies(raw) },
+                                onBulkPasteProxies = { raw, proto -> viewModel.importBulkProxies(raw, proto) },
                                 onTestInlineProxy = viewModel::testInlineProxy,
                                 onClearInlineProxyTest = viewModel::clearInlineProxyTest,
                                 onExportJson = { viewModel.exportProfilesJson() },
@@ -217,6 +220,9 @@ fun BidnexApp(
                             BidnexTab.BROWSER -> BrowserScreen(
                                 uiState = uiState,
                                 profiles = profiles,
+                                vpnServers = vpnServers,
+                                cookieVault = viewModel.cookieVault,
+                                onBindWebViewProxy = viewModel::bindWebViewProxyForProfile,
                                 onSelectTab = viewModel::selectBrowserTab,
                                 onCloseTab = viewModel::closeBrowserTab,
                                 onOpenProfileTab = { viewModel.openProfileInBrowser(it) },
@@ -224,6 +230,7 @@ fun BidnexApp(
                                 onNavigateUrl = viewModel::navigateBrowserUrl,
                                 onSendCommand = viewModel::sendBrowserCommand,
                                 onPageFinished = viewModel::onBrowserPageFinished,
+                                onTrackerBlocked = viewModel::incrementBlockedTrackers,
                                 onPageQaCaptured = viewModel::onPageQaResult
                             )
 
@@ -247,6 +254,7 @@ fun BidnexApp(
                                 vpnServers = vpnServers,
                                 onAddVpnServer = viewModel::addVpnServer,
                                 onToggleConnectServer = viewModel::toggleConnectVpnServer,
+                                onApplyServerToAllProfiles = viewModel::applyVpnServerToAllProfiles,
                                 onDeleteServer = viewModel::deleteVpnServer,
                                 onOpenOfficialUrl = { officialUrl ->
                                     viewModel.navigateBrowserUrl(officialUrl)

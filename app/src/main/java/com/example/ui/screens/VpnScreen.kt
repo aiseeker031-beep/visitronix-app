@@ -20,13 +20,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.ListAlt
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.ListAlt
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -90,6 +91,7 @@ fun VpnScreen(
     vpnServers: List<VpnServerEntity>,
     onAddVpnServer: (String, String, Int, String, CountryPreset, String) -> Unit,
     onToggleConnectServer: (VpnServerEntity) -> Unit,
+    onApplyServerToAllProfiles: (VpnServerEntity) -> Unit,
     onDeleteServer: (VpnServerEntity) -> Unit,
     onOpenOfficialUrl: (String) -> Unit,
     onRefreshPublicProxies: () -> Unit,
@@ -181,6 +183,7 @@ fun VpnScreen(
                         VpnServerRow(
                             server = server,
                             onToggle = { onToggleConnectServer(server) },
+                            onApplyAll = { onApplyServerToAllProfiles(server) },
                             onDelete = { onDeleteServer(server) }
                         )
                     }
@@ -294,7 +297,7 @@ fun VpnScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ListAlt,
+                            imageVector = Icons.AutoMirrored.Filled.ListAlt,
                             contentDescription = null,
                             tint = NeonGreen,
                             modifier = Modifier.size(22.dp)
@@ -375,6 +378,7 @@ fun VpnScreen(
 private fun VpnServerRow(
     server: VpnServerEntity,
     onToggle: () -> Unit,
+    onApplyAll: () -> Unit,
     onDelete: () -> Unit
 ) {
     Surface(
@@ -396,11 +400,28 @@ private fun VpnServerRow(
                 )
                 Text(
                     text = "${server.protocol} • ${server.host}:${server.port} • ${
-                        if (server.latencyMs > 0) "${server.latencyMs}ms" else "ping..."
+                        if (server.latencyMs > 0) "${server.latencyMs}ms" else "untested"
                     }",
                     fontFamily = JetBrainsMonoFontFamily,
                     fontSize = 10.5.sp,
                     color = if (server.isConnected) NeonGreen else TextSecondary
+                )
+                if (server.notes.isNotBlank()) {
+                    Text(
+                        text = server.notes,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 9.5.sp,
+                        color = ElectricCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            IconButton(onClick = onApplyAll) {
+                Icon(
+                    imageVector = Icons.Default.GroupAdd,
+                    contentDescription = "Apply server to all profiles",
+                    tint = ElectricCyan
                 )
             }
             Switch(
@@ -527,7 +548,7 @@ private fun PublicProxyRow(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "${item.protocol} • ${item.country}${if (item.latencyMs > 0) " • ${item.latencyMs}ms" else ""}",
+                    text = "${item.protocol} • ${item.country}${if (item.latencyMs > 0) " • ${item.latencyMs}ms" else ""} • ${item.status}",
                     style = MaterialTheme.typography.bodySmall,
                     color = when (item.status) {
                         "LIVE" -> NeonGreen
@@ -539,18 +560,25 @@ private fun PublicProxyRow(
             IconButton(onClick = onPing) {
                 Icon(
                     imageVector = Icons.Default.Speed,
-                    contentDescription = "Ping proxy",
+                    contentDescription = "Test proxy exit IP",
                     tint = ElectricCyan
                 )
             }
-            StatusPill(
-                text = "APPLY",
-                color = NeonGreen,
-                containerColor = NeonGreenContainer
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            TextButton(onClick = onApply) {
-                Text("Use", color = NeonGreen, fontWeight = FontWeight.Bold)
+            Surface(
+                onClick = onApply,
+                shape = RoundedCornerShape(16.dp),
+                color = NeonGreenContainer,
+                border = BorderStroke(1.dp, NeonGreen.copy(alpha = 0.7f)),
+                modifier = Modifier.minimumInteractiveComponentSize()
+            ) {
+                Text(
+                    text = "Assign",
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = NeonGreen,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
             }
         }
     }

@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -16,12 +18,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.GroupAdd
@@ -57,10 +62,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -99,10 +103,11 @@ fun ProfilesScreen(
     globalTargetUrl: String,
     inlineProxyResult: ProxyCheckResult?,
     isTestingInlineProxy: Boolean,
-    onCreateSingle: (String, String, CountryPreset, DevicePreset) -> Unit,
+    onCreateSingle: (String, String, String, CountryPreset, DevicePreset, String) -> Unit,
+    onUpdateProfile: (BrowserProfileEntity, String, String, String, CountryPreset, DevicePreset, String) -> Unit,
     onCreateMultiple: (Int) -> Unit,
-    onBulkPasteProxies: (String) -> Unit,
-    onTestInlineProxy: (String) -> Unit,
+    onBulkPasteProxies: (String, String) -> Unit,
+    onTestInlineProxy: (String, String) -> Unit,
     onClearInlineProxyTest: () -> Unit,
     onExportJson: suspend () -> String,
     onImportJson: (String) -> Unit,
@@ -115,6 +120,7 @@ fun ProfilesScreen(
     onDeleteProfile: (BrowserProfileEntity) -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
+    var editingProfile by remember { mutableStateOf<BrowserProfileEntity?>(null) }
     var showMultiDialog by remember { mutableStateOf(false) }
     var showBulkProxyDialog by remember { mutableStateOf(false) }
     var showImportExportDialog by remember { mutableStateOf(false) }
@@ -128,7 +134,6 @@ fun ProfilesScreen(
             contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 92.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Top Management Card matching Page 2/11
             item {
                 GlowCard(highlighted = true, contentPadding = PaddingValues(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -250,6 +255,10 @@ fun ProfilesScreen(
                     ProfileItemCard(
                         profile = profile,
                         onToggleAuto = { onToggleAutoEnabled(profile, it) },
+                        onEdit = {
+                            onClearInlineProxyTest()
+                            editingProfile = profile
+                        },
                         onTestProxy = { onTestProfileProxy(profile) },
                         onInspectFingerprint = { onInspectFingerprint(profile) },
                         onLaunchBrowser = { onLaunchInBrowser(profile) },
@@ -277,14 +286,32 @@ fun ProfilesScreen(
     }
 
     if (showCreateDialog) {
-        CreateProfileDialog(
+        ProfileEditorDialog(
+            existing = null,
+            defaultTargetUrl = globalTargetUrl,
             inlineProxyResult = inlineProxyResult,
             isTestingInlineProxy = isTestingInlineProxy,
             onTestProxy = onTestInlineProxy,
             onDismiss = { showCreateDialog = false },
-            onConfirm = { name, proxy, country, device ->
-                onCreateSingle(name, proxy, country, device)
+            onConfirm = { name, proxy, protocol, country, device, targetUrl ->
+                onCreateSingle(name, proxy, protocol, country, device, targetUrl)
                 showCreateDialog = false
+            }
+        )
+    }
+
+    if (editingProfile != null) {
+        val target = editingProfile!!
+        ProfileEditorDialog(
+            existing = target,
+            defaultTargetUrl = target.targetUrl.ifBlank { globalTargetUrl },
+            inlineProxyResult = inlineProxyResult,
+            isTestingInlineProxy = isTestingInlineProxy,
+            onTestProxy = onTestInlineProxy,
+            onDismiss = { editingProfile = null },
+            onConfirm = { name, proxy, protocol, country, device, targetUrl ->
+                onUpdateProfile(target, name, proxy, protocol, country, device, targetUrl)
+                editingProfile = null
             }
         )
     }
@@ -302,8 +329,8 @@ fun ProfilesScreen(
     if (showBulkProxyDialog) {
         BulkProxyPasteDialog(
             onDismiss = { showBulkProxyDialog = false },
-            onConfirm = { text ->
-                onBulkPasteProxies(text)
+            onConfirm = { text, proto ->
+                onBulkPasteProxies(text, proto)
                 showBulkProxyDialog = false
             }
         )
@@ -334,6 +361,7 @@ fun ProfilesScreen(
 private fun ProfileItemCard(
     profile: BrowserProfileEntity,
     onToggleAuto: (Boolean) -> Unit,
+    onEdit: () -> Unit,
     onTestProxy: () -> Unit,
     onInspectFingerprint: () -> Unit,
     onLaunchBrowser: () -> Unit,
@@ -400,13 +428,28 @@ private fun ProfileItemCard(
                     )
                     Text(
                         text = buildString {
-                            append(profile.proxyRaw.ifBlank { "Direct Connection" })
+                            if (profile.proxyRaw.isNotBlank()) {
+                                append("${profile.proxyProtocol}://${profile.proxyRaw}")
+                                if (profile.proxyUser.isNotBlank()) append(" [AUTH]")
+                            } else {
+                                append("Direct Connection")
+                            }
                             if (profile.lastLatencyMs > 0) append(" • ${profile.lastLatencyMs}ms")
                             if (profile.lastIp.isNotBlank() && profile.lastIp != "Direct") append(" • ${profile.lastIp}")
                         },
                         fontFamily = JetBrainsMonoFontFamily,
                         fontSize = 10.5.sp,
-                        color = statusColor.copy(alpha = 0.9f),
+                        color = statusColor.copy(alpha = 0.92f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (profile.proxyError.isNotBlank()) {
+                    Text(
+                        text = "Error: ${profile.proxyError}",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 9.5.sp,
+                        color = SignalRed,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -414,7 +457,7 @@ private fun ProfileItemCard(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -429,6 +472,16 @@ private fun ProfileItemCard(
                         imageVector = Icons.Default.Language,
                         contentDescription = "Open in Browser",
                         tint = NeonGreen
+                    )
+                }
+                IconButton(
+                    onClick = onEdit,
+                    modifier = Modifier.testTag("profile_edit_${profile.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = "Edit profile & proxy",
+                        tint = TextPrimary
                     )
                 }
                 IconButton(
@@ -467,17 +520,40 @@ private fun ProfileItemCard(
 }
 
 @Composable
-private fun CreateProfileDialog(
+private fun ProfileEditorDialog(
+    existing: BrowserProfileEntity?,
+    defaultTargetUrl: String,
     inlineProxyResult: ProxyCheckResult?,
     isTestingInlineProxy: Boolean,
-    onTestProxy: (String) -> Unit,
+    onTestProxy: (String, String) -> Unit,
     onDismiss: () -> Unit,
-    onConfirm: (String, String, CountryPreset, DevicePreset) -> Unit
+    onConfirm: (String, String, String, CountryPreset, DevicePreset, String) -> Unit
 ) {
-    var name by remember { mutableStateOf("") }
-    var proxyInput by remember { mutableStateOf("") }
-    var selectedCountry by remember { mutableStateOf(ProfileCatalog.countries.first()) }
-    var selectedDevice by remember { mutableStateOf(ProfileCatalog.devices.first()) }
+    val initialProxyText = remember(existing) {
+        if (existing == null || existing.proxyHost.isBlank()) ""
+        else buildString {
+            append(existing.proxyHost).append(":").append(existing.proxyPort)
+            if (existing.proxyUser.isNotBlank()) {
+                append(":").append(existing.proxyUser).append(":").append(existing.proxyPass)
+            }
+        }
+    }
+    var name by remember(existing) { mutableStateOf(existing?.name ?: "") }
+    var proxyInput by remember(existing) { mutableStateOf(initialProxyText) }
+    var proxyProtocol by remember(existing) { mutableStateOf(existing?.proxyProtocol?.ifBlank { "HTTP" } ?: "HTTP") }
+    var targetUrl by remember(existing) { mutableStateOf(defaultTargetUrl) }
+    var selectedCountry by remember(existing) {
+        mutableStateOf(
+            ProfileCatalog.countries.firstOrNull { it.code == existing?.countryCode }
+                ?: ProfileCatalog.countries.first()
+        )
+    }
+    var selectedDevice by remember(existing) {
+        mutableStateOf(
+            ProfileCatalog.devices.firstOrNull { it.model == existing?.deviceModel }
+                ?: ProfileCatalog.devices.first()
+        )
+    }
     var showCountryMenu by remember { mutableStateOf(false) }
     var showDeviceMenu by remember { mutableStateOf(false) }
 
@@ -494,10 +570,17 @@ private fun CreateProfileDialog(
         onDismissRequest = onDismiss,
         containerColor = DeepForestSurface,
         title = {
-            Text("Create Profile", color = TextPrimary, fontWeight = FontWeight.Bold)
+            Text(
+                if (existing == null) "Create Profile" else "Edit ${existing.name}",
+                color = TextPrimary,
+                fontWeight = FontWeight.Bold
+            )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -509,10 +592,40 @@ private fun CreateProfileDialog(
                         .fillMaxWidth()
                         .testTag("input_profile_name")
                 )
+
+                // Protocol selector (HTTP / HTTPS / SOCKS5)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("HTTP", "HTTPS", "SOCKS5").forEach { proto ->
+                        val selected = proxyProtocol.equals(proto, ignoreCase = true)
+                        Surface(
+                            onClick = { proxyProtocol = proto },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) NeonGreen else CardDarkSurface,
+                            border = BorderStroke(1.dp, if (selected) NeonGreen else BorderEmerald)
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = proto,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = if (selected) OnNeonGreen else TextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+
                 OutlinedTextField(
                     value = proxyInput,
                     onValueChange = { proxyInput = it },
-                    label = { Text("Proxy (IP:Port:User:Pass — optional)") },
+                    label = { Text("Proxy (host:port or host:port:user:pass)") },
                     placeholder = { Text("185.199.108.133:8080:user:pass") },
                     singleLine = true,
                     colors = fieldColors,
@@ -520,7 +633,17 @@ private fun CreateProfileDialog(
                         .fillMaxWidth()
                         .testTag("input_profile_proxy")
                 )
-                // Country picker
+
+                OutlinedTextField(
+                    value = targetUrl,
+                    onValueChange = { targetUrl = it },
+                    label = { Text("Start URL") },
+                    placeholder = { Text("https://www.whatismyip.com") },
+                    singleLine = true,
+                    colors = fieldColors,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
                 Box {
                     NeonOutlinedButton(
                         text = "${selectedCountry.flag} ${selectedCountry.name} (${selectedCountry.code})",
@@ -544,7 +667,7 @@ private fun CreateProfileDialog(
                         }
                     }
                 }
-                // Device model picker
+
                 Box {
                     NeonOutlinedButton(
                         text = "${selectedDevice.model} • Android ${selectedDevice.androidVersion}",
@@ -570,11 +693,11 @@ private fun CreateProfileDialog(
                 }
 
                 NeonOutlinedButton(
-                    text = if (isTestingInlineProxy) "Testing..." else "TEST PROXY",
+                    text = if (isTestingInlineProxy) "Testing Exit IP..." else "TEST PROXY",
                     icon = Icons.Default.Speed,
                     borderColor = NeonGreen.copy(alpha = 0.7f),
                     contentColor = NeonGreen,
-                    onClick = { onTestProxy(proxyInput) },
+                    onClick = { onTestProxy(proxyInput, proxyProtocol) },
                     enabled = !isTestingInlineProxy,
                     modifier = Modifier.fillMaxWidth(),
                     testTagName = "btn_test_inline_proxy"
@@ -590,7 +713,7 @@ private fun CreateProfileDialog(
                             color = NeonGreen,
                             strokeWidth = 2.dp
                         )
-                        Text("Checking connection & latency...", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        Text("Resolving exit IP through $proxyProtocol proxy...", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                     }
                 } else if (inlineProxyResult != null) {
                     Surface(
@@ -606,7 +729,7 @@ private fun CreateProfileDialog(
                                 fontSize = 12.sp
                             )
                             Text(
-                                text = "IP: ${inlineProxyResult.resolvedIp} • Latency: ${inlineProxyResult.latencyMs}ms",
+                                text = "Exit IP: ${inlineProxyResult.resolvedIp} • Latency: ${inlineProxyResult.latencyMs}ms",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 color = TextPrimary,
                                 fontSize = 11.sp
@@ -623,8 +746,8 @@ private fun CreateProfileDialog(
         },
         confirmButton = {
             NeonPrimaryButton(
-                text = "Create",
-                onClick = { onConfirm(name, proxyInput, selectedCountry, selectedDevice) },
+                text = if (existing == null) "Create" else "Save",
+                onClick = { onConfirm(name, proxyInput, proxyProtocol, selectedCountry, selectedDevice, targetUrl) },
                 testTagName = "confirm_create_profile"
             )
         },
@@ -697,9 +820,10 @@ private fun MultipleProfilesDialog(
 @Composable
 private fun BulkProxyPasteDialog(
     onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit
+    onConfirm: (String, String) -> Unit
 ) {
     var text by remember { mutableStateOf("") }
+    var defaultProto by remember { mutableStateOf("HTTP") }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = DeepForestSurface,
@@ -707,14 +831,41 @@ private fun BulkProxyPasteDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Paste one proxy per line (host:port or host:port:user:pass). Proxies will be assigned to existing profiles or create new ones automatically.",
+                    "Paste one proxy per line (host:port, host:port:user:pass, user:pass@host:port, or socks5://...).",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("HTTP", "SOCKS5").forEach { proto ->
+                        val selected = defaultProto == proto
+                        Surface(
+                            onClick = { defaultProto = proto },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) NeonGreen else CardDarkSurface,
+                            border = BorderStroke(1.dp, if (selected) NeonGreen else BorderEmerald)
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Default: $proto",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.5.sp,
+                                    color = if (selected) OnNeonGreen else TextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
-                    placeholder = { Text("proxy.example.net:3120\n198.51.100.12:8080:user:pass") },
+                    placeholder = { Text("proxy.example.net:3120\nsocks5://user:pass@198.51.100.12:1080") },
                     minLines = 5,
                     maxLines = 8,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -732,7 +883,7 @@ private fun BulkProxyPasteDialog(
         confirmButton = {
             NeonPrimaryButton(
                 text = "Assign & Test",
-                onClick = { onConfirm(text) },
+                onClick = { onConfirm(text, defaultProto) },
                 testTagName = "confirm_bulk_proxy"
             )
         },
@@ -749,7 +900,7 @@ private fun ImportExportDialog(
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     var jsonText by remember { mutableStateOf("") }
     var exportedNotice by remember { mutableStateOf<String?>(null) }
 
@@ -765,7 +916,8 @@ private fun ImportExportDialog(
                         scope.launch {
                             val exported = onExportJson()
                             jsonText = exported
-                            clipboard.setText(AnnotatedString(exported))
+                            val cm = context.getSystemService(ClipboardManager::class.java)
+                            cm?.setPrimaryClip(ClipData.newPlainText("Bidnex Profiles", exported))
                             exportedNotice = "Copied JSON to clipboard!"
                         }
                     },
@@ -833,7 +985,7 @@ private fun TargetLinkDialog(
                     value = url,
                     onValueChange = { url = it },
                     label = { Text("Target URL") },
-                    placeholder = { Text("https://example.com") },
+                    placeholder = { Text("https://www.whatismyip.com") },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = NeonGreen,

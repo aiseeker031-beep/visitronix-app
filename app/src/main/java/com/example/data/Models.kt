@@ -21,11 +21,13 @@ data class BrowserProfileEntity(
     val timezone: String,
     val canvasSeed: String,
     val proxyRaw: String = "",
+    val proxyProtocol: String = "HTTP",
     val proxyHost: String = "",
     val proxyPort: Int = 0,
     val proxyUser: String = "",
     val proxyPass: String = "",
     val proxyStatus: String = ProxyStatus.DIRECT,
+    val proxyError: String = "",
     val lastIp: String = "Direct",
     val lastLatencyMs: Int = 0,
     val cookiesCount: Int = 0,
@@ -207,21 +209,29 @@ object ProfileCatalog {
 
     data class ParsedProxy(
         val raw: String,
+        val protocol: String,
         val host: String,
         val port: Int,
         val user: String,
         val pass: String
     )
 
-    fun parseProxyString(input: String): ParsedProxy? {
+    fun parseProxyString(input: String, defaultProtocol: String = "HTTP"): ParsedProxy? {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        val protocol = when {
+            lower.startsWith("socks5://") || lower.startsWith("socks5h://") -> "SOCKS5"
+            lower.startsWith("socks4://") || lower.startsWith("socks://") -> "SOCKS5"
+            lower.startsWith("https://") -> "HTTPS"
+            lower.startsWith("http://") -> "HTTP"
+            else -> defaultProtocol.uppercase().ifBlank { "HTTP" }
+        }
         val cleaned = trimmed
-            .removePrefix("http://")
-            .removePrefix("https://")
-            .removePrefix("socks5://")
-            .removePrefix("socks4://")
+            .replace(Regex("^(?i)(https?|socks5h?|socks4|socks)://"), "")
             .trim()
+            .trimEnd('/')
+
         // Format: user:pass@host:port
         if (cleaned.contains("@")) {
             val atParts = cleaned.split("@", limit = 2)
@@ -231,6 +241,7 @@ object ProfileCatalog {
             if (hp[0].isBlank() || port !in 1..65535) return null
             return ParsedProxy(
                 raw = "${hp[0]}:$port",
+                protocol = protocol,
                 host = hp[0],
                 port = port,
                 user = cred.getOrNull(0).orEmpty(),
@@ -247,6 +258,7 @@ object ProfileCatalog {
         val pass = parts.getOrNull(3)?.trim().orEmpty()
         return ParsedProxy(
             raw = "$host:$port",
+            protocol = protocol,
             host = host,
             port = port,
             user = user,
@@ -260,9 +272,10 @@ object ProfileCatalog {
         country: CountryPreset = countries[index % countries.size],
         device: DevicePreset = devices[index % devices.size],
         proxyInput: String = "",
+        proxyProtocol: String = "HTTP",
         targetUrl: String = "https://example.com"
     ): BrowserProfileEntity {
-        val parsed = parseProxyString(proxyInput)
+        val parsed = parseProxyString(proxyInput, proxyProtocol)
         return BrowserProfileEntity(
             name = customName?.takeIf { it.isNotBlank() } ?: "Profile $index",
             countryCode = country.code,
@@ -278,12 +291,14 @@ object ProfileCatalog {
             timezone = country.timezone,
             canvasSeed = generateCanvasSeed(),
             proxyRaw = parsed?.raw ?: "",
+            proxyProtocol = parsed?.protocol ?: "HTTP",
             proxyHost = parsed?.host ?: "",
             proxyPort = parsed?.port ?: 0,
             proxyUser = parsed?.user ?: "",
             proxyPass = parsed?.pass ?: "",
             proxyStatus = if (parsed != null) ProxyStatus.TESTING else ProxyStatus.DIRECT,
-            lastIp = if (parsed != null) "Unverified" else "Direct",
+            proxyError = "",
+            lastIp = if (parsed != null) "Checking..." else "Direct",
             targetUrl = targetUrl
         )
     }
